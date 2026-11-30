@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ark-bls12-381 = "0.6.0"
+ark-ff = "0.6.0"
+ark-std = "0.6.0"
