@@ -2,9 +2,9 @@ use ark_bls12_381::Fr;
 use ark_ff::{One, Zero};
 
 // f~(r) = sum_w f(w) * chi_w(r),  chi_w(r) = prod_i (r_i if w_i = 1 else 1 - r_i)
-// bit i of the index w pairs with r[i]; stream.len() must be 2^r.len()
+// bit i of the index w pairs with r[i]; a stream shorter than 2^r.len() is treated as zero-padded
 pub fn eval_mle_on_value(stream: &[Fr], r: &[Fr]) -> Fr {
-    assert_eq!(stream.len(), 1usize << r.len());
+    assert!(stream.len() <= 1usize << r.len());
     stream.iter().enumerate().fold(Fr::zero(), |ans, (w, f_w)| {
         let chi: Fr = r
             .iter()
