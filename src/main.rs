@@ -1,5 +1,7 @@
+mod mle;
+
 use ark_bls12_381::Fr;
-use ark_ff::{One, Zero};
+use mle::eval_mle_on_value;
 
 const V: usize = 16; // bit length of func args
 
@@ -12,25 +14,8 @@ fn generate_stream() -> Vec<Fr> {
 fn main() {
     let stream = generate_stream();
     // f(w) = w, so its MLE is sum_i 2^i * r_i: check on an off-cube point
-    let r: [Fr; V] = std::array::from_fn(|i| Fr::from(7 * i as u64 + 3));
+    let r: Vec<Fr> = (0..V).map(|i| Fr::from(7 * i as u64 + 3)).collect();
     let expected: Fr = (0..V).map(|i| Fr::from(1u64 << i) * r[i]).sum();
     assert_eq!(eval_mle_on_value(&stream, &r), expected);
     println!("mle ok");
-}
-
-// f~(r) = sum_w f(w) * chi_w(r),  chi_w(r) = prod_i (r_i if w_i = 1 else 1 - r_i)
-// bit i of the index w pairs with r[i]
-fn eval_mle_on_value(stream: &[Fr], r: &[Fr; V]) -> Fr {
-    stream.iter().enumerate().fold(Fr::zero(), |ans, (w, f_w)| {
-        let chi: Fr = (0..V)
-            .map(|i| {
-                if (w >> i) & 1 == 1 {
-                    r[i]
-                } else {
-                    Fr::one() - r[i]
-                }
-            })
-            .product();
-        ans + *f_w * chi
-    })
 }
