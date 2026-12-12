@@ -13,6 +13,13 @@ pub struct Prover<G: Fn(&[Fr]) -> Fr> {
     challenges: Vec<Fr>, // r_0..r_{i-1}, bound so far
 }
 
+// What the verifier talks to: any prover that sends round messages and binds challenges.
+pub trait SumcheckProver {
+    fn claim(&self) -> Fr;
+    fn round_poly(&self) -> Vec<Fr>;
+    fn bind(&mut self, r: Fr);
+}
+
 // the point (prefix..., bits of w) with `bits` boolean coordinates appended
 fn with_cube_suffix(prefix: &[Fr], w: usize, bits: usize) -> Vec<Fr> {
     let mut pt = prefix.to_vec();
@@ -39,16 +46,18 @@ impl<G: Fn(&[Fr]) -> Fr> Prover<G> {
             .map(|w| (self.g)(&with_cube_suffix(prefix, w, free)))
             .sum()
     }
+}
 
+impl<G: Fn(&[Fr]) -> Fr> SumcheckProver for Prover<G> {
     // the big computation the verifier doesn't want to do
-    pub fn claim(&self) -> Fr {
+    fn claim(&self) -> Fr {
         self.sum_over_cube(&[])
     }
 
     // round i message: g_i(0), g_i(1), ..., g_i(d), where
     // g_i(X) = sum_w g(r_0, ..., r_{i-1}, X, w)
     // d+1 values determine g_i since it has degree <= d
-    pub fn round_poly(&self) -> Vec<Fr> {
+    fn round_poly(&self) -> Vec<Fr> {
         (0..=self.d)
             .map(|t| {
                 let x = Fr::from(t as u64);
@@ -58,8 +67,45 @@ impl<G: Fn(&[Fr]) -> Fr> Prover<G> {
             .collect()
     }
 
-    pub fn bind(&mut self, r: Fr) {
+    fn bind(&mut self, r: Fr) {
         self.challenges.push(r);
+    }
+}
+
+// Fast prover for g = H~, the MLE of a table on {0,1}^v (d = 1): O(2^v) total, no calls to g.
+// The table always holds H~(r_0, ..., r_{i-1}, w) for boolean w; the current variable is bit 0.
+pub struct BinaryHypercubeProver {
+    table: Vec<Fr>,
+}
+
+impl BinaryHypercubeProver {
+    pub fn new(table: &[Fr]) -> Self {
+        // zero-pad to 2^v, matching eval_mle_on_value's treatment of short streams
+        let mut table = table.to_vec();
+        table.resize(table.len().next_power_of_two(), Fr::from(0u64));
+        Self { table }
+    }
+}
+
+impl SumcheckProver for BinaryHypercubeProver {
+    fn claim(&self) -> Fr {
+        self.table.iter().sum()
+    }
+
+    // g_i(0) = sum of even entries (bit 0 = 0), g_i(1) = sum of odd entries (bit 0 = 1)
+    fn round_poly(&self) -> Vec<Fr> {
+        let g0 = self.table.iter().step_by(2).sum();
+        let g1 = self.table.iter().skip(1).step_by(2).sum();
+        vec![g0, g1]
+    }
+
+    // bind bit 0 to r: H~(r, rest) = H~(0, rest) + r * (H~(1, rest) - H~(0, rest))
+    fn bind(&mut self, r: Fr) {
+        self.table = self
+            .table
+            .chunks(2)
+            .map(|p| p[0] + r * (p[1] - p[0]))
+            .collect();
     }
 }
 
@@ -86,13 +132,19 @@ pub struct Verifier<G: Fn(&[Fr]) -> Fr> {
     g: G,
     v: usize,
     d: usize,
-    expected: Fr,        // the claim, then g_{i-1}(r_{i-1}): what g_i(0) + g_i(1) must equal
+    expected: Fr, // the claim, then g_{i-1}(r_{i-1}): what g_i(0) + g_i(1) must equal
     challenges: Vec<Fr>, // r_0..r_{i-1}
 }
 
 impl<G: Fn(&[Fr]) -> Fr> Verifier<G> {
     pub fn new(g: G, v: usize, d: usize, claim: Fr) -> Self {
-        Self { g, v, d, expected: claim, challenges: Vec::new() }
+        Self {
+            g,
+            v,
+            d,
+            expected: claim,
+            challenges: Vec::new(),
+        }
     }
 
     // check the round message g_i(0..=d); on success reply with the challenge r_i, on failure None
@@ -113,11 +165,11 @@ impl<G: Fn(&[Fr]) -> Fr> Verifier<G> {
 }
 
 // run the v rounds between the two parties
-pub fn run_protocol<P, V>(p: &mut Prover<P>, ver: &mut Verifier<V>, rng: &mut impl Rng) -> bool
-where
-    P: Fn(&[Fr]) -> Fr,
-    V: Fn(&[Fr]) -> Fr,
-{
+pub fn run_protocol<V: Fn(&[Fr]) -> Fr>(
+    p: &mut impl SumcheckProver,
+    ver: &mut Verifier<V>,
+    rng: &mut impl Rng,
+) -> bool {
     for _ in 0..ver.v {
         match ver.receive(&p.round_poly(), rng) {
             Some(r) => p.bind(r),
@@ -141,13 +193,50 @@ mod tests {
         assert!(run_protocol(&mut p, &mut Verifier::new(g, v, d, c), rng));
 
         let mut p = Prover::new(g, v, d);
-        assert!(!run_protocol(&mut p, &mut Verifier::new(g, v, d, c + Fr::one()), rng));
+        assert!(!run_protocol(
+            &mut p,
+            &mut Verifier::new(g, v, d, c + Fr::one()),
+            rng
+        ));
     }
 
     #[test]
     fn mle_of_stream() {
         let stream: Vec<Fr> = (0..1u64 << 6).map(Fr::from).collect();
         run(|r: &[Fr]| eval_mle_on_value(&stream, r), 6, 1);
+    }
+
+    #[test]
+    fn mle_prover_fast_path() {
+        let stream: Vec<Fr> = (0..1u64 << 10).map(|x| Fr::from(x * x + 1)).collect();
+        let g = |r: &[Fr]| eval_mle_on_value(&stream, r);
+        let rng = &mut ark_std::test_rng();
+
+        let mut p = BinaryHypercubeProver::new(&stream);
+        let c = p.claim();
+        assert!(run_protocol(&mut p, &mut Verifier::new(g, 10, 1, c), rng));
+
+        let mut p = BinaryHypercubeProver::new(&stream);
+        assert!(!run_protocol(
+            &mut p,
+            &mut Verifier::new(g, 10, 1, c + Fr::one()),
+            rng
+        ));
+    }
+
+    #[test]
+    fn mle_prover_matches_general_prover() {
+        // same challenges in, same round messages out
+        let stream: Vec<Fr> = (0..1u64 << 5).map(|x| Fr::from(3 * x + 2)).collect();
+        let mut fast = BinaryHypercubeProver::new(&stream);
+        let mut slow = Prover::new(|r: &[Fr]| eval_mle_on_value(&stream, r), 5, 1);
+        assert_eq!(fast.claim(), slow.claim());
+        for i in 0..5u64 {
+            assert_eq!(fast.round_poly(), slow.round_poly());
+            let r = Fr::from(17 * i + 5);
+            fast.bind(r);
+            slow.bind(r);
+        }
     }
 
     #[test]

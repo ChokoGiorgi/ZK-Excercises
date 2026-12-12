@@ -38,9 +38,12 @@ evaluations don't determine the round polynomials and soundness is lost.
 - `run_protocol(&mut prover, &mut verifier, rng)` runs the `v` rounds.
 
 The verifier fixes `v` and `d` itself and never reads them from the prover.
-The prover makes `(d+1) * 2^(v-i)` calls to `g` in round `i`. With
-`g = eval_mle_on_value(&stream, _)` that is `O(4^v)` in total; folding tables
-(for `g` a product of MLEs) would bring it down to `O(d * 2^v)`.
+The general prover makes `(d+1) * 2^(v-i)` calls to `g` in round `i`; with
+`g = eval_mle_on_value(&stream, _)` that is `O(4^v)` in total.
+
+For `g = H~`, the MLE of a table on `{0,1}^v`, use `BinaryHypercubeProver::new(&table)` we use its multilinearity and known structure to reduce the number of calls to `g`. So the whole
+protocol costs `O(2^v)` and never calls `g`. Both provers implement
+`SumcheckProver`, which is what `run_protocol` takes; the verifier is the same.
 
 ## Run
 
