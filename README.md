@@ -35,15 +35,55 @@ evaluations don't determine the round polynomials and soundness is lost.
   `g_i(0) + g_i(1)` against the running value and replies with a random `r_i`
   (or `None` to reject); it carries `g_i(r_i)` forward by Lagrange
   interpolation. `finish()` makes the single query `g(r_0, ..., r_{v-1})`.
-- `run_protocol(&mut prover, &mut verifier, rng)` runs the `v` rounds.
+- `run_protocol(&mut prover, &mut verifier, rng)` runs the `v` rounds and the
+  final query. `run_rounds` runs only the rounds; `reduced_claim()` then gives
+  the point `(r_0, ..., r_{v-1})` and the value `g` must take there, for callers
+  (like GKR) that check it without querying `g`.
 
 The verifier fixes `v` and `d` itself and never reads them from the prover.
 The general prover makes `(d+1) * 2^(v-i)` calls to `g` in round `i`; with
 `g = eval_mle_on_value(&stream, _)` that is `O(4^v)` in total.
 
-For `g = H~`, the MLE of a table on `{0,1}^v`, use `BinaryHypercubeProver::new(&table)` we use its multilinearity and known structure to reduce the number of calls to `g`. So the whole
-protocol costs `O(2^v)` and never calls `g`. Both provers implement
+For `g = H~`, the MLE of a table on `{0,1}^v`, use
+`BinaryHypercubeProver::new(&table)`. It uses multilinearity to fold the table
+in half each round, so the whole protocol costs `O(2^v)` and never calls `g`. Both provers implement
 `SumcheckProver`, which is what `run_protocol` takes; the verifier is the same.
+
+## GKR (`src/GKR.rs`)
+
+Proves `circuit(inputs) = outputs` for a layered arithmetic circuit of fan-in-2
+add and mul gates. Layer `0` is the output layer and layer `depth()` holds the
+inputs; gate `a` of layer `i` reads gates `b`, `c` of layer `i + 1`. A circuit
+implements `ArithmeticCircuit` by giving its wiring and shape only:
+
+- `is_add_wiring(i, a, b, c)`, `is_mul_wiring(i, a, b, c)`: the wiring predicates
+- `num_gates_in_layer(i)` (a power of two) and `depth()`
+
+From these it gets `add_mle` / `mul_mle` (the MLEs `add~_i`, `mul~_i`) and
+`evaluate(inputs)`, the gate values `W_0, ..., W_depth` of every layer.
+
+`run_protocol(&circuit, inputs, outputs, rng)` runs an honest prover against the
+verifier. The claim is always of the form `W~_i(r) = m`:
+
+1. V picks a random `r_0` and sets `m = W~_0(r_0)` from the claimed outputs.
+2. For each layer, sum-check (degree 2, `2k` variables) proves
+   ```
+   m = sum_{b, c in {0,1}^k} add~_i(r, b, c) (W~_{i+1}(b) + W~_{i+1}(c)) + mul~_i(r, b, c) W~_{i+1}(b) W~_{i+1}(c)
+   ```
+   ending at a point `(b*, c*)`.
+3. Two claims, about `W~_{i+1}(b*)` and `W~_{i+1}(c*)`, are reduced to one: P
+   sends `q(t) = W~_{i+1}(l(t))` on the line `l(t) = b* + t (c* - b*)` (degree
+   `<= k`, so `k + 1` values). V checks the sum-check's final value with `q(0)`,
+   `q(1)`, picks a random `t*`, and continues with `r = l(t*)`, `m = q(t*)`.
+4. At the input layer V checks `m = W~_depth(r)` from the inputs itself.
+
+Type aliases (`Layer`, `Gate`, `Point`, `LayerValues`, `Evals`) name what each
+`usize` / `Vec<Fr>` means.
+
+Limitations: the prover uses the general sum-check prover and evaluates
+`add~_i` / `mul~_i` by brute force over all `2^(k_i + 2 k_{i+1})` wirings, so it
+is exponential in layer width (fine for small test circuits; marked `TODO`).
+Every layer below the output needs at least 2 gates.
 
 ## Run
 
@@ -58,4 +98,8 @@ different number of variables (default 16).
 
 The tests run sum-check on the MLE of a stream (`d = 1`) and on a degree-2
 polynomial, checking that an honest claim is accepted and `claim + 1` is
-rejected, and check the interpolation against a known quadratic.
+rejected, and check the interpolation against a known quadratic. The GKR tests
+use the circuit `[(x0 + x1) * (x2 + x3), (x0 + x1) + (x2 + x3)]`: they check
+`evaluate` against the hand-computed outputs, that `add~` / `mul~` match the
+wiring predicates on the cube, and that GKR accepts the true outputs and rejects
+each output off by one.
