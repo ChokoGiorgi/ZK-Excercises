@@ -110,7 +110,7 @@ impl SumcheckProver for BinaryHypercubeProver {
 }
 
 // Lagrange interpolation on nodes 0..=d: the degree-d polynomial through evals, at r
-fn eval_at(evals: &[Fr], r: Fr) -> Fr {
+pub fn eval_at(evals: &[Fr], r: Fr) -> Fr {
     (0..evals.len())
         .map(|j| {
             let (num, den) =
@@ -160,12 +160,19 @@ impl<G: Fn(&[Fr]) -> Fr> Verifier<G> {
 
     // after v rounds: the one query to g, at the random point (r_0, ..., r_{v-1})
     pub fn finish(&self) -> bool {
-        self.challenges.len() == self.v && self.expected == (self.g)(&self.challenges)
+        let (point, expected) = self.reduced_claim();
+        point.len() == self.v && expected == (self.g)(point)
+    }
+
+    // what the rounds reduced the claim to: g(r_0, ..., r_{v-1}) should equal this value.
+    // For callers (like GKR) that check it some other way than querying g.
+    pub fn reduced_claim(&self) -> (&[Fr], Fr) {
+        (&self.challenges, self.expected)
     }
 }
 
-// run the v rounds between the two parties
-pub fn run_protocol<V: Fn(&[Fr]) -> Fr>(
+// the v rounds between the two parties, without the final query
+pub fn run_rounds<V: Fn(&[Fr]) -> Fr>(
     p: &mut impl SumcheckProver,
     ver: &mut Verifier<V>,
     rng: &mut impl Rng,
@@ -176,7 +183,15 @@ pub fn run_protocol<V: Fn(&[Fr]) -> Fr>(
             None => return false,
         }
     }
-    ver.finish()
+    true
+}
+
+pub fn run_protocol<V: Fn(&[Fr]) -> Fr>(
+    p: &mut impl SumcheckProver,
+    ver: &mut Verifier<V>,
+    rng: &mut impl Rng,
+) -> bool {
+    run_rounds(p, ver, rng) && ver.finish()
 }
 
 #[cfg(test)]

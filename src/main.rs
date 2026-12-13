@@ -1,3 +1,4 @@
+mod GKR;
 mod mle;
 mod sumcheck;
 
