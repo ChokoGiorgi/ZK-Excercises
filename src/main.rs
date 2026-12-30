@@ -1,6 +1,7 @@
 mod GKR;
 mod mle;
 mod sumcheck;
+mod transcript;
 
 use ark_bls12_381::Fr;
 use mle::eval_mle_on_value;

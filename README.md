@@ -91,6 +91,20 @@ Limitations: the verifier evaluates `add~_i` / `mul~_i` from the gate list, so i
 does `O(S_i + S_{i+1})` work per layer, not `O(log S)`.
 Every layer below the output needs at least 2 gates.
 
+### Non-interactive (`src/transcript.rs`)
+
+`prove(&circuit, inputs)` returns the outputs and a `Proof`: every message P
+would send. `verify(&circuit, inputs, outputs, &proof)` checks it with no
+interaction. This is Fiat-Shamir: each challenge is a SHA-256 hash of the circuit,
+inputs, outputs and all messages so far, so P can't choose a message after seeing
+the challenge that answers it. `Transcript` implements `RngCore`, so the verifier
+code is the same as in the interactive protocol.
+
+The proof is not zero-knowledge, and its soundness is heuristic (it models SHA-256
+as a random oracle). GKR with Fiat-Shamir has known attacks when a prover can
+choose a circuit that computes the transcript's own hash, so don't accept circuits
+from untrusted parties.
+
 ## Run
 
 ```sh
@@ -101,7 +115,8 @@ cargo test --release bench_gkr -- --ignored --nocapture   # GKR benchmark
 
 The benchmark prints the median of 5 runs for growing circuit width and depth.
 `sumcheck ms` is the sum-check prover alone; `protocol ms` covers prover and
-verifier together.
+verifier together; `prove ms` and `verify ms` are the two sides of the
+non-interactive version.
 
 `main` uses `f(w) = w`, whose MLE is `sum_i 2^i * r_i`, and asserts the
 evaluator matches at an off-cube point. Change `V` in `src/main.rs` for a

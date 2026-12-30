@@ -4,6 +4,7 @@ use ark_std::rand::Rng;
 
 use crate::mle::{chi_table, eval_mle_on_value};
 use crate::sumcheck::{self, SumcheckProver, bind_table};
+use crate::transcript::Transcript;
 
 // Names for what each usize / Fr / Vec<Fr> means. Aliases only: they document, the compiler treats them as the plain types.
 type Layer = usize; // layer index: 0 = outputs, depth() = inputs
@@ -208,6 +209,28 @@ impl<'a, C: ArithmeticCircuit> Prover<'a, C> {
     }
 }
 
+// V's end of layer i, after sum-check left the claim f_r(point) = expected with point = (b, c):
+// check it using P's q, then return the claim (r', m') about the next layer, W~_{i+1}(r') = m'. None rejects.
+fn next_claim(
+    circuit: &impl ArithmeticCircuit,
+    i: Layer,
+    r: &Point,
+    point: &Point,
+    expected: Fr,
+    q: &[Fr],
+    rng: &mut impl Rng,
+) -> Option<(PointBuf, Fr)> {
+    let k = point.len() / 2;
+    let (b, c): (&Point, &Point) = point.split_at(k);
+    // q is claimed to be W~_{i+1} on the line through b and c, so q(0) = W~(b) and q(1) = W~(c)
+    if q.len() != k + 1 || layer_poly(circuit, i, r, b, c, q[0], q[1]) != expected {
+        return None;
+    }
+    // q itself is checked at a random point on the line, which becomes the next layer's claim
+    let t: Fr = Fr::rand(rng);
+    Some((line(b, c, t), sumcheck::eval_at(q, t)))
+}
+
 // GKR between an honest prover and the verifier on the claim circuit(inputs) = outputs.
 // Each layer turns a claim m = W~_i(r) into a claim about W~_{i+1}; at the bottom V checks the inputs itself.
 fn run_protocol<C: ArithmeticCircuit>(
@@ -237,26 +260,122 @@ fn run_protocol<C: ArithmeticCircuit>(
         }
         // sum-check left V with the claim f_r(point) = expected, point = (b, c) in F^{2k}
         let (point, expected): (&Point, Fr) = v.reduced_claim();
-        // here b and c are the two points in sum-check's final claim, which V will use to check f_r(b, c) = expected
         let (b, c): (&Point, &Point) = point.split_at(k);
 
-        // P sends q = W~_{i+1} on the line through b and c; V checks f_r(b, c) using q(0), q(1)
-        // how using q(0) and q(1)? f_r(b, c) = add~_i(r, b, c) * (W~(b) + W~(c)) + mul~_i(r, b, c) * W~(b) * W~(c), and q(0) = W~(b), q(1) = W~(c)
+        // P sends q = W~_{i+1} on the line through b and c
         let q: Evals = prover.restrict_to_line(i + 1, b, c);
-        if q.len() != k + 1 || layer_poly(circuit, i, &r, b, c, q[0], q[1]) != expected {
-            return false;
+        match next_claim(circuit, i, &r, point, expected, &q, rng) {
+            Some(claim) => (r, m) = claim,
+            None => return false,
         }
-        // here we need a single polynomial q that agrees with W~_{i+1} on the line through b and c
-        // the verifier uses q[0] and q[1] to check the W~_{i} claim, and then the next layer's claim is about W~_{i+1} at a random point on that line
-        // V: a random point on the line becomes the next layer's claim
-        let t: Fr = Fr::rand(rng);
-        r = line(b, c, t);
-
-        //
-        m = sumcheck::eval_at(&q, t);
     }
 
     // the input layer is known to V
+    m == eval_mle_on_value(inputs, &r)
+}
+
+// P's messages for one layer
+#[derive(Clone)]
+struct LayerProof {
+    rounds: Vec<Evals>, // the 2k sum-check round polynomials
+    q: Evals,           // W~_{i+1} on the line through b and c
+}
+
+// Non-interactive proof that circuit(inputs) = outputs: every message P would send, output layer first
+#[derive(Clone)]
+struct Proof {
+    layers: Vec<LayerProof>,
+}
+
+// The transcript starts with the whole statement. Leaving any of it out would let a cheating prover
+// learn the challenges first and pick that part afterwards.
+fn statement_transcript(
+    circuit: &impl ArithmeticCircuit,
+    inputs: &[Fr],
+    outputs: &[Fr],
+) -> Transcript {
+    let mut transcript = Transcript::new(b"ProofsArgsZK GKR v1");
+    transcript.absorb(&(circuit.depth() as u64).to_le_bytes());
+    for i in 0..circuit.depth() {
+        let gates: Vec<u8> = circuit
+            .gates(i)
+            .iter()
+            .flat_map(|g| [(g.op == Op::Mul) as u64, g.b as u64, g.c as u64])
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        transcript.absorb(&gates);
+    }
+    transcript.absorb_frs(inputs);
+    transcript.absorb_frs(outputs);
+    transcript
+}
+
+// run_protocol's prover, with challenges from the transcript. Returns (outputs, proof).
+fn prove(circuit: &impl ArithmeticCircuit, inputs: &[Fr]) -> (LayerValues, Proof) {
+    let prover = Prover::new(circuit, inputs);
+    let outputs = prover.layers[0].clone();
+    let mut transcript = statement_transcript(circuit, inputs, &outputs);
+
+    let mut r: PointBuf = (0..log2(outputs.len()))
+        .map(|_| Fr::rand(&mut transcript))
+        .collect();
+    let mut layers = Vec::new();
+    for i in 0..circuit.depth() {
+        let k: usize = log2(circuit.num_gates_in_layer(i + 1));
+        let mut p = prover.layer_sumcheck(i, &r);
+        let mut point: PointBuf = Vec::new();
+        let mut rounds = Vec::new();
+        for _ in 0..2 * k {
+            let evals = p.round_poly();
+            transcript.absorb_frs(&evals);
+            let challenge = Fr::rand(&mut transcript);
+            p.bind(challenge);
+            point.push(challenge);
+            rounds.push(evals);
+        }
+        let (b, c) = point.split_at(k);
+        let q = prover.restrict_to_line(i + 1, b, c);
+        transcript.absorb_frs(&q);
+        r = line(b, c, Fr::rand(&mut transcript));
+        layers.push(LayerProof { rounds, q });
+    }
+    (outputs, Proof { layers })
+}
+
+// run_protocol's verifier, with messages from the proof and challenges from the transcript.
+// inputs, outputs and proof are untrusted: any wrong shape is rejected, not a panic.
+fn verify(circuit: &impl ArithmeticCircuit, inputs: &[Fr], outputs: &[Fr], proof: &Proof) -> bool {
+    if inputs.len() != circuit.num_gates_in_layer(circuit.depth())
+        || outputs.len() != circuit.num_gates_in_layer(0)
+        || proof.layers.len() != circuit.depth()
+    {
+        return false;
+    }
+    let mut transcript = statement_transcript(circuit, inputs, outputs);
+
+    let mut r: PointBuf = (0..log2(outputs.len()))
+        .map(|_| Fr::rand(&mut transcript))
+        .collect();
+    let mut m: Fr = eval_mle_on_value(outputs, &r);
+    for (i, LayerProof { rounds, q }) in proof.layers.iter().enumerate() {
+        let k: usize = log2(circuit.num_gates_in_layer(i + 1));
+        if rounds.len() != 2 * k {
+            return false;
+        }
+        let mut v = sumcheck::Verifier::new(|_: &[Fr]| -> Fr { unreachable!() }, 2 * k, 2, m);
+        for evals in rounds {
+            transcript.absorb_frs(evals);
+            if v.receive(evals, &mut transcript).is_none() {
+                return false;
+            }
+        }
+        let (point, expected) = v.reduced_claim();
+        transcript.absorb_frs(q);
+        match next_claim(circuit, i, &r, point, expected, q, &mut transcript) {
+            Some(claim) => (r, m) = claim,
+            None => return false,
+        }
+    }
     m == eval_mle_on_value(inputs, &r)
 }
 
@@ -308,6 +427,49 @@ mod tests {
             let mut bad = outputs.clone();
             bad[j] += Fr::one();
             assert!(!run_protocol(&TestCircuit, &inputs(), &bad, rng));
+        }
+    }
+
+    #[test]
+    fn non_interactive_proof() {
+        let circuit = TestCircuit;
+        let (outputs, proof) = prove(&circuit, &inputs());
+        assert_eq!(outputs, circuit.evaluate(&inputs())[0]);
+        assert!(verify(&circuit, &inputs(), &outputs, &proof));
+
+        // the proof is bound to its statement
+        for j in 0..outputs.len() {
+            let mut bad = outputs.clone();
+            bad[j] += Fr::one();
+            assert!(!verify(&circuit, &inputs(), &bad, &proof));
+        }
+        for j in 0..inputs().len() {
+            let mut bad = inputs();
+            bad[j] += Fr::one();
+            assert!(!verify(&circuit, &bad, &outputs, &proof));
+        }
+        assert!(!verify(&circuit, &inputs()[1..], &outputs, &proof));
+        assert!(!verify(&circuit, &inputs(), &outputs[1..], &proof));
+
+        // changing any message, or the number of messages, is rejected
+        let rejects = |change: &dyn Fn(&mut Proof)| {
+            let mut bad = proof.clone();
+            change(&mut bad);
+            assert!(!verify(&circuit, &inputs(), &outputs, &bad));
+        };
+        rejects(&|p| p.layers.truncate(1));
+        for (i, layer) in proof.layers.iter().enumerate() {
+            rejects(&|p| p.layers[i].rounds.truncate(1));
+            rejects(&|p| p.layers[i].q.truncate(1));
+            for j in 0..layer.q.len() {
+                rejects(&|p| p.layers[i].q[j] += Fr::one());
+            }
+            for round in 0..layer.rounds.len() {
+                rejects(&|p| p.layers[i].rounds[round].clear());
+                for j in 0..3 {
+                    rejects(&|p| p.layers[i].rounds[round][j] += Fr::one());
+                }
+            }
         }
     }
 
@@ -418,8 +580,8 @@ mod tests {
 
         let rng = &mut ark_std::test_rng();
         println!(
-            "{:>5} {:>5} {:>13} {:>13} {:>13}",
-            "width", "depth", "evaluate ms", "sumcheck ms", "protocol ms"
+            "{:>5} {:>5} {:>13} {:>13} {:>13} {:>13} {:>13}",
+            "width", "depth", "evaluate ms", "sumcheck ms", "protocol ms", "prove ms", "verify ms"
         );
         // grow the width at fixed depth, then the depth at fixed width
         for (k, depth) in [
@@ -455,8 +617,14 @@ mod tests {
             });
             // prover and verifier together, including the prover's own evaluate
             let protocol = median_ms(|| assert!(run_protocol(&circuit, &inputs, &outputs, rng)));
+            // the non-interactive version, each side alone
+            let prove_ms = median_ms(|| {
+                black_box(prove(&circuit, &inputs));
+            });
+            let (_, proof) = prove(&circuit, &inputs);
+            let verify_ms = median_ms(|| assert!(verify(&circuit, &inputs, &outputs, &proof)));
             println!(
-                "{:>5} {depth:>5} {evaluate:>13.4} {sumcheck:>13.4} {protocol:>13.3}",
+                "{:>5} {depth:>5} {evaluate:>13.4} {sumcheck:>13.4} {protocol:>13.3} {prove_ms:>13.3} {verify_ms:>13.3}",
                 1 << k
             );
         }
