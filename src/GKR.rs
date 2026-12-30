@@ -283,4 +283,62 @@ mod tests {
             }
         }
     }
+
+    // every layer has 2^k gates; gate a reads gates a and a ^ 1 of the next layer, even gates add, odd gates multiply
+    struct BenchCircuit {
+        k: usize,
+        depth: usize,
+    }
+    impl ArithmeticCircuit for BenchCircuit {
+        fn is_mul_wiring(&self, _: Layer, gate: Gate, input1: Gate, input2: Gate) -> bool {
+            gate % 2 == 1 && input1 == gate && input2 == gate ^ 1
+        }
+        fn is_add_wiring(&self, _: Layer, gate: Gate, input1: Gate, input2: Gate) -> bool {
+            gate % 2 == 0 && input1 == gate && input2 == gate ^ 1
+        }
+        fn num_gates_in_layer(&self, _: Layer) -> usize {
+            1 << self.k
+        }
+        fn depth(&self) -> usize {
+            self.depth
+        }
+    }
+
+    // cargo test --release bench_gkr -- --ignored --nocapture
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_gkr() {
+        use std::{hint::black_box, time::Instant};
+
+        // median of 5 runs, in milliseconds
+        fn median_ms(mut f: impl FnMut()) -> f64 {
+            let mut times: Vec<f64> = (0..5)
+                .map(|_| {
+                    let start = Instant::now();
+                    f();
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            times[2]
+        }
+
+        let rng = &mut ark_std::test_rng();
+        println!(
+            "{:>5} {:>5} {:>13} {:>13}",
+            "width", "depth", "evaluate ms", "protocol ms"
+        );
+        // grow the width at fixed depth, then the depth at fixed width
+        for (k, depth) in [(1, 2), (2, 2), (3, 2), (4, 2), (2, 4), (2, 8), (2, 16)] {
+            let circuit = BenchCircuit { k, depth };
+            let inputs: Vec<Fr> = (0..1 << k).map(|_| Fr::rand(rng)).collect();
+            let outputs = circuit.evaluate(&inputs)[0].clone();
+            let evaluate = median_ms(|| {
+                black_box(circuit.evaluate(black_box(&inputs)));
+            });
+            // prover and verifier together, including the prover's own evaluate
+            let protocol = median_ms(|| assert!(run_protocol(&circuit, &inputs, &outputs, rng)));
+            println!("{:>5} {depth:>5} {evaluate:>13.4} {protocol:>13.3}", 1 << k);
+        }
+    }
 }

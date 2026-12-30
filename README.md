@@ -90,7 +90,11 @@ Every layer below the output needs at least 2 gates.
 ```sh
 cargo run --release
 cargo test
+cargo test --release bench_gkr -- --ignored --nocapture   # GKR benchmark
 ```
+
+The benchmark prints the median of 5 runs for growing circuit width and depth.
+`protocol ms` covers prover and verifier together.
 
 `main` uses `f(w) = w`, whose MLE is `sum_i 2^i * r_i`, and asserts the
 evaluator matches at an off-cube point. Change `V` in `src/main.rs` for a
