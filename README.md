@@ -80,9 +80,15 @@ verifier. The claim is always of the form `W~_i(r) = m`:
 Type aliases (`Layer`, `Gate`, `Point`, `LayerValues`, `Evals`) name what each
 `usize` / `Vec<Fr>` means.
 
-Limitations: the prover uses the general sum-check prover and evaluates
-`add~_i` / `mul~_i` by brute force over all `2^(k_i + 2 k_{i+1})` wirings, so it
-is exponential in layer width (fine for small test circuits; marked `TODO`).
+The sum-check prover (`LayerProver`) binds `b` in the first `k` rounds and `c` in
+the last `k`. In each half the sum has the form `sum_x coef(x) W~(x) + rest(x)`,
+so it folds three tables of size `2^k` in half each round: `O(S_i + S_{i+1})`
+field operations per layer, for layers of `S_i` gates.
+
+Limitations: finding the gates from the wiring predicates still takes
+`S_i * S_{i+1}^2` predicate calls, and the verifier evaluates `add~_i` / `mul~_i`
+by brute force over all of those wirings, which now dominates the running time
+(both marked `TODO`).
 Every layer below the output needs at least 2 gates.
 
 ## Run
@@ -94,7 +100,8 @@ cargo test --release bench_gkr -- --ignored --nocapture   # GKR benchmark
 ```
 
 The benchmark prints the median of 5 runs for growing circuit width and depth.
-`protocol ms` covers prover and verifier together.
+`sumcheck ms` is the sum-check prover alone; `protocol ms` covers prover and
+verifier together.
 
 `main` uses `f(w) = w`, whose MLE is `sum_i 2^i * r_i`, and asserts the
 evaluator matches at an off-cube point. Change `V` in `src/main.rs` for a

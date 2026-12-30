@@ -2,8 +2,8 @@ use ark_bls12_381::Fr;
 use ark_ff::{UniformRand, Zero};
 use ark_std::rand::Rng;
 
-use crate::mle::eval_mle_on_value;
-use crate::sumcheck;
+use crate::mle::{chi_table, eval_mle_on_value};
+use crate::sumcheck::{self, SumcheckProver, bind_table};
 
 // Names for what each usize / Fr / Vec<Fr> means. Aliases only: they document, the compiler treats them as the plain types.
 type Layer = usize; // layer index: 0 = outputs, depth() = inputs
@@ -101,6 +101,123 @@ fn layer_poly(
     circuit.add_mle(i, r, b, c) * (wb + wc) + circuit.mul_mle(i, r, b, c) * wb * wc
 }
 
+// One gate of layer i, seen from the variables being summed over
+struct Wire {
+    weight: Fr, // chi_a(r), a = the gate's own index in layer i
+    b: Gate,
+    c: Gate,
+    is_mul: bool,
+}
+
+// Sum-check prover for f_r(b, c), linear in the number of gates: bind b first, then c.
+// A gate contributes weight * (W(b) + W(c)) or weight * W(b) * W(c), so with either half fixed, what's left is
+//   sum_x coef(x) * W~(x) + rest(x),   x = b in the first k rounds, x = c in the last k
+// with all three factors multilinear in x: fold their tables in half each round.
+struct LayerProver<'a> {
+    layer_values: &'a [Fr], // W_{i+1}
+    wires: Vec<Wire>,
+    challenges: PointBuf, // bound so far
+    coef: Vec<Fr>,
+    w: Vec<Fr>,
+    rest: Vec<Fr>,
+}
+
+impl<'a> LayerProver<'a> {
+    fn new(circuit: &impl ArithmeticCircuit, i: Layer, r: &Point, layer_values: &'a [Fr]) -> Self {
+        let n = layer_values.len();
+        assert!(n >= 2 && n.is_power_of_two());
+        let mut wires = Vec::new();
+        // TODO: O(S_i * S_{i+1}^2) predicate calls to find the gates, no field operations;
+        // have the circuit list its gates if this scan dominates.
+        for (a, weight) in chi_table(r).into_iter().enumerate() {
+            for b in 0..n {
+                for c in 0..n {
+                    if circuit.is_add_wiring(i, a, b, c) {
+                        wires.push(Wire {
+                            weight,
+                            b,
+                            c,
+                            is_mul: false,
+                        });
+                    }
+                    if circuit.is_mul_wiring(i, a, b, c) {
+                        wires.push(Wire {
+                            weight,
+                            b,
+                            c,
+                            is_mul: true,
+                        });
+                    }
+                }
+            }
+        }
+        let mut prover = Self {
+            layer_values,
+            wires,
+            challenges: Vec::new(),
+            coef: Vec::new(),
+            w: Vec::new(),
+            rest: Vec::new(),
+        };
+        // b is free, c is summed over the cube: the other input is W(c)
+        prover.fill_tables(|g| (g.b, g.weight, layer_values[g.c]));
+        prover
+    }
+
+    // term maps a gate to (x, weight, value of its other input)
+    fn fill_tables(&mut self, term: impl Fn(&Wire) -> (Gate, Fr, Fr)) {
+        self.w = self.layer_values.to_vec();
+        self.coef = vec![Fr::zero(); self.w.len()];
+        self.rest = vec![Fr::zero(); self.w.len()];
+        for g in &self.wires {
+            let (x, weight, other) = term(g);
+            if g.is_mul {
+                self.coef[x] += weight * other;
+            } else {
+                self.coef[x] += weight;
+                self.rest[x] += weight * other;
+            }
+        }
+    }
+}
+
+impl SumcheckProver for LayerProver<'_> {
+    fn claim(&self) -> Fr {
+        let g = self.round_poly();
+        g[0] + g[1]
+    }
+
+    // g(0), g(1), g(2); a table is linear in the current variable, so its value at 2 is 2 * hi - lo
+    fn round_poly(&self) -> Vec<Fr> {
+        let mut g = vec![Fr::zero(); 3];
+        let pairs = self
+            .coef
+            .chunks(2)
+            .zip(self.w.chunks(2))
+            .zip(self.rest.chunks(2));
+        for ((coef, w), rest) in pairs {
+            let at_2 = |p: &[Fr]| p[1] + p[1] - p[0];
+            g[0] += coef[0] * w[0] + rest[0];
+            g[1] += coef[1] * w[1] + rest[1];
+            g[2] += at_2(coef) * at_2(w) + at_2(rest);
+        }
+        g
+    }
+
+    fn bind(&mut self, r: Fr) {
+        self.challenges.push(r);
+        for table in [&mut self.coef, &mut self.w, &mut self.rest] {
+            *table = bind_table(table, r);
+        }
+        // all of b is bound to b*: rebuild the tables over c, the other input is W~(b*)
+        if 1 << self.challenges.len() == self.layer_values.len() {
+            let chi_b = chi_table(&self.challenges);
+            let w_b = self.w[0];
+            self.fill_tables(|g| (g.c, g.weight * chi_b[g.b], w_b));
+        }
+    }
+}
+
 struct Prover<'a, C: ArithmeticCircuit> {
     circuit: &'a C,
     layers: Vec<LayerValues>, // W_0 .. W_depth
@@ -115,31 +232,8 @@ impl<'a, C: ArithmeticCircuit> Prover<'a, C> {
     }
 
     // sum-check prover for W~_i(r) = sum_{b, c in {0,1}^k} f_r(b, c), k = log2(gates in layer i + 1); degree 2
-    // TODO: the general prover re-evaluates f from scratch at every point; the linear-time prover binds tables like BinaryHypercubeProver.
-    fn layer_sumcheck<'s>(
-        &'s self,
-        i: Layer,
-        r: &'s Point,
-    ) -> sumcheck::Prover<impl Fn(&Point) -> Fr + 's> {
-        let k: usize = log2(self.circuit.num_gates_in_layer(i + 1)); // variables of W~_{i+1}
-        let w: &LayerValues = &self.layers[i + 1];
-        // p = (b, c) in F^{2k}
-        // here f is the function in the sum-check protocol, which takes a point p and returns f_r(p) = f_r(b, c)
-        let f = move |p: &Point| {
-            let (b, c) = p.split_at(k);
-            layer_poly(
-                self.circuit,
-                i,
-                r,
-                b,
-                c,
-                eval_mle_on_value(w, b),
-                eval_mle_on_value(w, c),
-            )
-        };
-        // f is the function in the sum-check protocol, 2k variables
-        // degree is 2 cuz, f_r(b,c) is deg 2 cuz add~ and mul~ are deg 2 in b,c; W~(b) and W~(c) are deg 1 in b,c, so f_r(b,c) is deg 2 in b,c
-        sumcheck::Prover::new(f, 2 * k, 2)
+    fn layer_sumcheck(&self, i: Layer, r: &Point) -> LayerProver<'_> {
+        LayerProver::new(self.circuit, i, r, &self.layers[i + 1])
     }
 
     // restrict W~_{i+1} to the line through b and c, returning q(t) = W~_{i+1}(l(t)) for t = 0, 1, ..., k
@@ -178,7 +272,6 @@ fn run_protocol<C: ArithmeticCircuit>(
         if !sumcheck::run_rounds(&mut p, &mut v, rng) {
             return false;
         }
-        drop(p); // releases its borrow of r, which is replaced below
         // sum-check left V with the claim f_r(point) = expected, point = (b, c) in F^{2k}
         let (point, expected): (&Point, Fr) = v.reduced_claim();
         // here b and c are the two points in sum-check's final claim, which V will use to check f_r(b, c) = expected
@@ -304,6 +397,44 @@ mod tests {
         }
     }
 
+    // same challenges in, same round messages out as the general prover on f_r, which is the definition
+    #[test]
+    fn layer_prover_matches_general_prover() {
+        fn check(circuit: &impl ArithmeticCircuit) {
+            let rng = &mut ark_std::test_rng();
+            let inputs: Vec<Fr> = (0..circuit.num_gates_in_layer(circuit.depth()))
+                .map(|_| Fr::rand(rng))
+                .collect();
+            let prover = Prover::new(circuit, &inputs);
+            for i in 0..circuit.depth() {
+                let r: PointBuf = (0..log2(circuit.num_gates_in_layer(i)))
+                    .map(|_| Fr::rand(rng))
+                    .collect();
+                let w = &prover.layers[i + 1];
+                let k = log2(w.len());
+                // degree 2: add~, mul~, W~ are each linear in every variable, and f_r multiplies two of them
+                // that share a variable (add~ or mul~ with W~(b) or W~(c))
+                let f = |p: &Point| {
+                    let (b, c) = p.split_at(k);
+                    let (wb, wc) = (eval_mle_on_value(w, b), eval_mle_on_value(w, c));
+                    layer_poly(circuit, i, &r, b, c, wb, wc)
+                };
+                let mut slow = sumcheck::Prover::new(f, 2 * k, 2);
+                let mut fast = prover.layer_sumcheck(i, &r);
+                assert_eq!(fast.claim(), slow.claim());
+                assert_eq!(fast.claim(), eval_mle_on_value(&prover.layers[i], &r));
+                for _ in 0..2 * k {
+                    assert_eq!(fast.round_poly(), slow.round_poly());
+                    let challenge = Fr::rand(rng);
+                    fast.bind(challenge);
+                    slow.bind(challenge);
+                }
+            }
+        }
+        check(&TestCircuit);
+        check(&BenchCircuit { k: 2, depth: 2 });
+    }
+
     // cargo test --release bench_gkr -- --ignored --nocapture
     #[test]
     #[ignore = "benchmark"]
@@ -325,20 +456,45 @@ mod tests {
 
         let rng = &mut ark_std::test_rng();
         println!(
-            "{:>5} {:>5} {:>13} {:>13}",
-            "width", "depth", "evaluate ms", "protocol ms"
+            "{:>5} {:>5} {:>13} {:>13} {:>13}",
+            "width", "depth", "evaluate ms", "sumcheck ms", "protocol ms"
         );
         // grow the width at fixed depth, then the depth at fixed width
-        for (k, depth) in [(1, 2), (2, 2), (3, 2), (4, 2), (2, 4), (2, 8), (2, 16)] {
+        for (k, depth) in [
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (2, 4),
+            (2, 8),
+            (2, 16),
+        ] {
             let circuit = BenchCircuit { k, depth };
             let inputs: Vec<Fr> = (0..1 << k).map(|_| Fr::rand(rng)).collect();
             let outputs = circuit.evaluate(&inputs)[0].clone();
             let evaluate = median_ms(|| {
                 black_box(circuit.evaluate(black_box(&inputs)));
             });
+            // the sum-check prover alone, over all layers
+            let prover = Prover::new(&circuit, &inputs);
+            let r: PointBuf = (0..k).map(|_| Fr::rand(rng)).collect();
+            let sumcheck = median_ms(|| {
+                for i in 0..depth {
+                    let mut p = prover.layer_sumcheck(i, &r);
+                    for _ in 0..2 * k {
+                        black_box(p.round_poly());
+                        p.bind(r[0]);
+                    }
+                }
+            });
             // prover and verifier together, including the prover's own evaluate
             let protocol = median_ms(|| assert!(run_protocol(&circuit, &inputs, &outputs, rng)));
-            println!("{:>5} {depth:>5} {evaluate:>13.4} {protocol:>13.3}", 1 << k);
+            println!(
+                "{:>5} {depth:>5} {evaluate:>13.4} {sumcheck:>13.4} {protocol:>13.3}",
+                1 << k
+            );
         }
     }
 }

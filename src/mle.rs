@@ -21,6 +21,18 @@ pub fn eval_mle_on_value(stream: &[Fr], r: &[Fr]) -> Fr {
     })
 }
 
+// chi_w(r) for every w in {0,1}^r.len(), indexed by w, in O(2^r.len())
+pub fn chi_table(r: &[Fr]) -> Vec<Fr> {
+    let mut table = vec![Fr::one()];
+    for r_i in r {
+        // the new variable is the top bit of w: first half has it 0, second half has it 1
+        let hi: Vec<Fr> = table.iter().map(|chi| *chi * r_i).collect();
+        table.iter_mut().zip(&hi).for_each(|(lo, hi)| *lo -= hi);
+        table.extend(hi);
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -99,14 +99,17 @@ impl SumcheckProver for BinaryHypercubeProver {
         vec![g0, g1]
     }
 
-    // bind bit 0 to r: H~(r, rest) = H~(0, rest) + r * (H~(1, rest) - H~(0, rest))
     fn bind(&mut self, r: Fr) {
-        self.table = self
-            .table
-            .chunks(2)
-            .map(|p| p[0] + r * (p[1] - p[0]))
-            .collect();
+        self.table = bind_table(&self.table, r);
     }
+}
+
+// bind bit 0 of a multilinear table to r: H~(r, rest) = H~(0, rest) + r * (H~(1, rest) - H~(0, rest))
+pub fn bind_table(table: &[Fr], r: Fr) -> Vec<Fr> {
+    table
+        .chunks(2)
+        .map(|p| p[0] + r * (p[1] - p[0]))
+        .collect()
 }
 
 // Lagrange interpolation on nodes 0..=d: the degree-d polynomial through evals, at r
