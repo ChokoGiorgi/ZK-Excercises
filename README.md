@@ -56,11 +56,13 @@ add and mul gates. Layer `0` is the output layer and layer `depth()` holds the
 inputs; gate `a` of layer `i` reads gates `b`, `c` of layer `i + 1`. A circuit
 implements `ArithmeticCircuit` by giving its wiring and shape only:
 
-- `is_add_wiring(i, a, b, c)`, `is_mul_wiring(i, a, b, c)`: the wiring predicates
+- `gates(i)`: the gates of layer `i` in order, each an `Op` (`Add` or `Mul`) and
+  the indices `b`, `c` it reads
 - `num_gates_in_layer(i)` (a power of two) and `depth()`
 
-From these it gets `add_mle` / `mul_mle` (the MLEs `add~_i`, `mul~_i`) and
-`evaluate(inputs)`, the gate values `W_0, ..., W_depth` of every layer.
+From these it gets `wiring_mles` (the MLEs `add~_i`, `mul~_i`, summed over the
+actual gates only) and `evaluate(inputs)`, the gate values `W_0, ..., W_depth` of
+every layer. Both are linear in the number of gates.
 
 `run_protocol(&circuit, inputs, outputs, rng)` runs an honest prover against the
 verifier. The claim is always of the form `W~_i(r) = m`:
@@ -85,10 +87,8 @@ the last `k`. In each half the sum has the form `sum_x coef(x) W~(x) + rest(x)`,
 so it folds three tables of size `2^k` in half each round: `O(S_i + S_{i+1})`
 field operations per layer, for layers of `S_i` gates.
 
-Limitations: finding the gates from the wiring predicates still takes
-`S_i * S_{i+1}^2` predicate calls, and the verifier evaluates `add~_i` / `mul~_i`
-by brute force over all of those wirings, which now dominates the running time
-(both marked `TODO`).
+Limitations: the verifier evaluates `add~_i` / `mul~_i` from the gate list, so it
+does `O(S_i + S_{i+1})` work per layer, not `O(log S)`.
 Every layer below the output needs at least 2 gates.
 
 ## Run
@@ -112,5 +112,5 @@ polynomial, checking that an honest claim is accepted and `claim + 1` is
 rejected, and check the interpolation against a known quadratic. The GKR tests
 use the circuit `[(x0 + x1) * (x2 + x3), (x0 + x1) + (x2 + x3)]`: they check
 `evaluate` against the hand-computed outputs, that `add~` / `mul~` match the
-wiring predicates on the cube, and that GKR accepts the true outputs and rejects
+gate list on the cube, and that GKR accepts the true outputs and rejects
 each output off by one.

@@ -13,69 +13,62 @@ type PointBuf = Vec<Fr>; // owned Point (like Path / PathBuf)
 type LayerValues = Vec<Fr>; // W_i: the value of every gate of one layer, indexed by Gate
 type Evals = Vec<Fr>; // a univariate polynomial, given by its values at t = 0, 1, ..., degree
 
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Add,
+    Mul,
+}
+
+// A gate of layer i: applies op to gates b and c of layer i + 1
+#[derive(Clone, Copy)]
+struct GateDef {
+    op: Op,
+    b: Gate,
+    c: Gate,
+}
+
 // Layered fan-in-2 circuit. Layer 0 is the output layer, layer depth() holds the inputs.
-// Gate `gate` of `layer` reads gates input1, input2 of `layer + 1`.
 trait ArithmeticCircuit {
-    fn is_mul_wiring(&self, layer: Layer, gate: Gate, input1: Gate, input2: Gate) -> bool;
-    fn is_add_wiring(&self, layer: Layer, gate: Gate, input1: Gate, input2: Gate) -> bool;
+    // the gates of `layer` < depth(), in order: entry a defines gate a
+    fn gates(&self, layer: Layer) -> Vec<GateDef>;
     fn num_gates_in_layer(&self, layer: Layer) -> usize; // must be a power of two
     fn depth(&self) -> usize;
 
-    // add~_layer(z, x, y): z is a gate of `layer`, x and y are gates of `layer + 1`
-    fn add_mle(&self, layer: Layer, z: &Point, x: &Point, y: &Point) -> Fr {
-        wiring_mle(|a, b, c| self.is_add_wiring(layer, a, b, c), z, x, y)
-    }
-    // mul~_layer(z, x, y)
-    fn mul_mle(&self, layer: Layer, z: &Point, x: &Point, y: &Point) -> Fr {
-        wiring_mle(|a, b, c| self.is_mul_wiring(layer, a, b, c), z, x, y)
+    // (add~_layer(z, x, y), mul~_layer(z, x, y)): z is a gate of `layer`, x and y are gates of `layer + 1`.
+    // Each is the sum of chi_a(z) * chi_b(x) * chi_c(y) over the gates (a, b, c) with that op; every other term is 0.
+    fn wiring_mles(&self, layer: Layer, z: &Point, x: &Point, y: &Point) -> (Fr, Fr) {
+        let (chi_z, chi_x, chi_y) = (chi_table(z), chi_table(x), chi_table(y));
+        let (mut add, mut mul) = (Fr::zero(), Fr::zero());
+        for (g, chi_a) in self.gates(layer).iter().zip(chi_z) {
+            let term = chi_a * chi_x[g.b] * chi_y[g.c];
+            match g.op {
+                Op::Add => add += term,
+                Op::Mul => mul += term,
+            }
+        }
+        (add, mul)
     }
 
-    // gate values of every layer, straight from the wiring: result[0] = outputs, result[depth] = inputs
-    // TODO: O(S_i * S_{i+1}^2) per layer; enumerate each gate's actual inputs for O(S).
+    // gate values of every layer: result[0] = outputs, result[depth] = inputs
     fn evaluate(&self, inputs: &[Fr]) -> Vec<LayerValues> {
         assert_eq!(inputs.len(), self.num_gates_in_layer(self.depth()));
         let mut layers: Vec<LayerValues> = vec![inputs.to_vec()];
         for i in (0..self.depth()).rev() {
             let next: &LayerValues = layers.last().unwrap(); // W_{i+1}, already computed
-            let cur: LayerValues = (0..self.num_gates_in_layer(i))
-                .map(|a: Gate| {
-                    let mut v = Fr::zero();
-                    for b in 0..next.len() {
-                        for c in 0..next.len() {
-                            if self.is_add_wiring(i, a, b, c) {
-                                v += next[b] + next[c];
-                            }
-                            if self.is_mul_wiring(i, a, b, c) {
-                                v += next[b] * next[c];
-                            }
-                        }
-                    }
-                    v
+            let cur: LayerValues = self
+                .gates(i)
+                .iter()
+                .map(|g| match g.op {
+                    Op::Add => next[g.b] + next[g.c],
+                    Op::Mul => next[g.b] * next[g.c],
                 })
                 .collect();
+            assert_eq!(cur.len(), self.num_gates_in_layer(i));
             layers.push(cur);
         }
         layers.reverse();
         layers
     }
-}
-
-// MLE of a wiring predicate: sum over boolean (a, b, c) of pred(a, b, c) * chi_a(z) * chi_b(x) * chi_c(y).
-// The point lengths set the layer sizes: 2^|z| gates in the layer, 2^|x| = 2^|y| in the next one.
-// Bit i of a pairs with z[i] (same convention as eval_mle_on_value).
-// TODO: brute force over 2^(|z|+|x|+|y|) points; for big layers sum chi over the actual gates only (O(S) instead).
-fn wiring_mle(pred: impl Fn(Gate, Gate, Gate) -> bool, z: &Point, x: &Point, y: &Point) -> Fr {
-    assert_eq!(x.len(), y.len());
-    let (kz, kx) = (z.len(), x.len());
-    let table: Vec<Fr> = (0..1usize << (kz + 2 * kx))
-        .map(|w| {
-            let a: Gate = w & ((1 << kz) - 1);
-            let b: Gate = (w >> kz) & ((1 << kx) - 1);
-            let c: Gate = w >> (kz + kx);
-            Fr::from(pred(a, b, c) as u64)
-        })
-        .collect();
-    eval_mle_on_value(&table, &[z, x, y].concat())
 }
 
 fn log2(n: usize) -> usize {
@@ -98,15 +91,8 @@ fn layer_poly(
     wb: Fr,
     wc: Fr,
 ) -> Fr {
-    circuit.add_mle(i, r, b, c) * (wb + wc) + circuit.mul_mle(i, r, b, c) * wb * wc
-}
-
-// One gate of layer i, seen from the variables being summed over
-struct Wire {
-    weight: Fr, // chi_a(r), a = the gate's own index in layer i
-    b: Gate,
-    c: Gate,
-    is_mul: bool,
+    let (add, mul) = circuit.wiring_mles(i, r, b, c);
+    add * (wb + wc) + mul * wb * wc
 }
 
 // Sum-check prover for f_r(b, c), linear in the number of gates: bind b first, then c.
@@ -114,9 +100,9 @@ struct Wire {
 //   sum_x coef(x) * W~(x) + rest(x),   x = b in the first k rounds, x = c in the last k
 // with all three factors multilinear in x: fold their tables in half each round.
 struct LayerProver<'a> {
-    layer_values: &'a [Fr], // W_{i+1}
-    wires: Vec<Wire>,
-    challenges: PointBuf, // bound so far
+    layer_values: &'a [Fr],    // W_{i+1}
+    gates: Vec<(Fr, GateDef)>, // each gate of layer i with its weight chi_a(r), a = its index
+    challenges: PointBuf,      // bound so far
     coef: Vec<Fr>,
     w: Vec<Fr>,
     rest: Vec<Fr>,
@@ -126,56 +112,33 @@ impl<'a> LayerProver<'a> {
     fn new(circuit: &impl ArithmeticCircuit, i: Layer, r: &Point, layer_values: &'a [Fr]) -> Self {
         let n = layer_values.len();
         assert!(n >= 2 && n.is_power_of_two());
-        let mut wires = Vec::new();
-        // TODO: O(S_i * S_{i+1}^2) predicate calls to find the gates, no field operations;
-        // have the circuit list its gates if this scan dominates.
-        for (a, weight) in chi_table(r).into_iter().enumerate() {
-            for b in 0..n {
-                for c in 0..n {
-                    if circuit.is_add_wiring(i, a, b, c) {
-                        wires.push(Wire {
-                            weight,
-                            b,
-                            c,
-                            is_mul: false,
-                        });
-                    }
-                    if circuit.is_mul_wiring(i, a, b, c) {
-                        wires.push(Wire {
-                            weight,
-                            b,
-                            c,
-                            is_mul: true,
-                        });
-                    }
-                }
-            }
-        }
+        let gates = chi_table(r).into_iter().zip(circuit.gates(i)).collect();
         let mut prover = Self {
             layer_values,
-            wires,
+            gates,
             challenges: Vec::new(),
             coef: Vec::new(),
             w: Vec::new(),
             rest: Vec::new(),
         };
         // b is free, c is summed over the cube: the other input is W(c)
-        prover.fill_tables(|g| (g.b, g.weight, layer_values[g.c]));
+        prover.fill_tables(|weight, g| (g.b, weight, layer_values[g.c]));
         prover
     }
 
     // term maps a gate to (x, weight, value of its other input)
-    fn fill_tables(&mut self, term: impl Fn(&Wire) -> (Gate, Fr, Fr)) {
+    fn fill_tables(&mut self, term: impl Fn(Fr, GateDef) -> (Gate, Fr, Fr)) {
         self.w = self.layer_values.to_vec();
         self.coef = vec![Fr::zero(); self.w.len()];
         self.rest = vec![Fr::zero(); self.w.len()];
-        for g in &self.wires {
-            let (x, weight, other) = term(g);
-            if g.is_mul {
-                self.coef[x] += weight * other;
-            } else {
-                self.coef[x] += weight;
-                self.rest[x] += weight * other;
+        for &(weight, g) in &self.gates {
+            let (x, weight, other) = term(weight, g);
+            match g.op {
+                Op::Add => {
+                    self.coef[x] += weight;
+                    self.rest[x] += weight * other;
+                }
+                Op::Mul => self.coef[x] += weight * other,
             }
         }
     }
@@ -213,7 +176,7 @@ impl SumcheckProver for LayerProver<'_> {
         if 1 << self.challenges.len() == self.layer_values.len() {
             let chi_b = chi_table(&self.challenges);
             let w_b = self.w[0];
-            self.fill_tables(|g| (g.c, g.weight * chi_b[g.b], w_b));
+            self.fill_tables(|weight, g| (g.c, weight * chi_b[g.b], w_b));
         }
     }
 }
@@ -309,12 +272,13 @@ mod tests {
     // layer 2 (inputs): x0, x1, x2, x3
     struct TestCircuit;
     impl ArithmeticCircuit for TestCircuit {
-        fn is_mul_wiring(&self, layer: Layer, gate: Gate, input1: Gate, input2: Gate) -> bool {
-            (layer, gate, input1, input2) == (0, 0, 0, 1)
-        }
-        fn is_add_wiring(&self, layer: Layer, gate: Gate, input1: Gate, input2: Gate) -> bool {
-            (layer, gate, input1, input2) == (0, 1, 0, 1)
-                || (layer == 1 && gate < 2 && input1 == 2 * gate && input2 == 2 * gate + 1)
+        fn gates(&self, layer: Layer) -> Vec<GateDef> {
+            let gate = |op, b, c| GateDef { op, b, c };
+            match layer {
+                0 => vec![gate(Op::Mul, 0, 1), gate(Op::Add, 0, 1)],
+                1 => vec![gate(Op::Add, 0, 1), gate(Op::Add, 2, 3)],
+                _ => unreachable!(),
+            }
         }
         fn num_gates_in_layer(&self, layer: Layer) -> usize {
             [2, 2, 4][layer]
@@ -347,9 +311,9 @@ mod tests {
         }
     }
 
-    // on boolean points the MLEs must agree with the wiring predicates
+    // on boolean points the MLEs must be 1 exactly at the gates of that op
     #[test]
-    fn wiring_mle_matches_predicate_on_cube() {
+    fn wiring_mles_match_gates_on_cube() {
         let bits = |v: usize, k: usize| -> Vec<Fr> {
             (0..k).map(|i| Fr::from(((v >> i) & 1) as u64)).collect()
         };
@@ -363,14 +327,9 @@ mod tests {
                 for b in 0..1 << kx {
                     for d in 0..1 << kx {
                         let (z, x, y) = (bits(a, kz), bits(b, kx), bits(d, kx));
-                        assert_eq!(
-                            c.add_mle(layer, &z, &x, &y),
-                            Fr::from(c.is_add_wiring(layer, a, b, d) as u64)
-                        );
-                        assert_eq!(
-                            c.mul_mle(layer, &z, &x, &y),
-                            Fr::from(c.is_mul_wiring(layer, a, b, d) as u64)
-                        );
+                        let g = c.gates(layer)[a];
+                        let is = |op| Fr::from((g.op == op && (g.b, g.c) == (b, d)) as u64);
+                        assert_eq!(c.wiring_mles(layer, &z, &x, &y), (is(Op::Add), is(Op::Mul)));
                     }
                 }
             }
@@ -383,11 +342,14 @@ mod tests {
         depth: usize,
     }
     impl ArithmeticCircuit for BenchCircuit {
-        fn is_mul_wiring(&self, _: Layer, gate: Gate, input1: Gate, input2: Gate) -> bool {
-            gate % 2 == 1 && input1 == gate && input2 == gate ^ 1
-        }
-        fn is_add_wiring(&self, _: Layer, gate: Gate, input1: Gate, input2: Gate) -> bool {
-            gate % 2 == 0 && input1 == gate && input2 == gate ^ 1
+        fn gates(&self, _: Layer) -> Vec<GateDef> {
+            (0..1 << self.k)
+                .map(|a| GateDef {
+                    op: if a % 2 == 0 { Op::Add } else { Op::Mul },
+                    b: a,
+                    c: a ^ 1,
+                })
+                .collect()
         }
         fn num_gates_in_layer(&self, _: Layer) -> usize {
             1 << self.k
@@ -467,6 +429,8 @@ mod tests {
             (4, 2),
             (5, 2),
             (6, 2),
+            (10, 2),
+            (14, 2),
             (2, 4),
             (2, 8),
             (2, 16),
